@@ -477,15 +477,18 @@ def _pp_line(items: List[Dict]) -> str:
 def _threshold_text(level: str, thresholds) -> str:
     """只列出该数据级别实际用到的阈值。"""
     compute, io, comm = thresholds[0], thresholds[1], thresholds[2]
+    memcpy = thresholds[3] if len(thresholds) > 3 else io
+    cpu = thresholds[4] if len(thresholds) > 4 else io
     parts = []
     if level == "cluster":
         return (f"计算类（computing）{compute} 倍、"
-                f"Host（free）{io} 倍、集合通信（comm）{comm} 倍")
+                f"CPU（free）{cpu} 倍、集合通信（comm）{comm} 倍")
     if level in ("level0", "level1"):
         parts.append(f"计算（针对KERNEL_AICORE和KERNEL_AIVEC）{compute} 倍")
-        parts.append(f"IO/CPU（针对MEMCPY_ASYNC和Host）{io} 倍")
+        parts.append(f"内存搬运（针对MEMCPY_ASYNC）{memcpy} 倍")
+        parts.append(f"CPU（针对Host）{cpu} 倍")
     else:
-        parts.append(f"IO/CPU（针对Host）{io} 倍")
+        parts.append(f"CPU（针对Host）{cpu} 倍")
     parts.append(f"集合通信（comm）{comm} 倍")
     if level in ("level0", "levelnone"):
         parts.append(f"PP 点对点通信等待占比（pp_comm）{_pp_percent()}%")
@@ -580,7 +583,7 @@ def render(detection: Dict, level: str, thresholds, metric_dir: str = "",
     """把检测结果表翻成自然语言。只描述检测层给的结果，不做任何额外判断。"""
     unavailable = unavailable or {}
     lines: List[str] = [f"检测结果（数据级别：{level or '未知'}）："]
-    pct_note = "括号内百分数 =（劣化指数 − 1）× 100%，表示相对基线的劣化比例，数值越大表示偏离基线越多"
+    pct_note = "括号内百分数 =（劣化指数 - 1）× 100%，表示相对基线的劣化比例，数值越大表示偏离基线越多"
     if level in ("level0", "levelnone"):
         pct_note += "；PP 点对点通信的括号内数值为等待时间占会话时长的比例"
     lines.append("说明：" + pct_note + "。")
@@ -620,8 +623,9 @@ def render(detection: Dict, level: str, thresholds, metric_dir: str = "",
         label, _kind = _comm_label(item, is_pp=True)
         pp_items.append((label, item))
 
+    link_items = detection.get("comm_link") or []
     lines.append("2、通信类故障检测结果：")
-    if not cards and not groups and not pp_items:
+    if not cards and not groups and not pp_items and not link_items:
         comm_missing = "comm" in unavailable
         pp_missing = "pp_comm" in unavailable
         if comm_missing and pp_missing:
@@ -638,21 +642,37 @@ def render(detection: Dict, level: str, thresholds, metric_dir: str = "",
         else:
             lines.append("无")
     else:
-        card_text = "、".join(f"{label}({_pct(item.get('metric_value'))})"
-                             for label, item in cards)
-        group_text = "、".join(f"{label}({_pct(item.get('metric_value'))})"
-                              for label, item in groups)
-        lines.append(f"慢通信卡：{card_text or '无'}")
-        top = _top3_line([label for label, _ in cards])
-        if top:
-            lines.append(top)
-        lines.append(f"慢通信域：{group_text or '无'}")
-        top = _top3_line([label for label, _ in groups])
-        if top:
-            lines.append(top)
-        if level in ("level1", "cluster"):
-            lines.append("说明：慢通信卡为组内检测，表示该卡带宽相对同组其他 rank 较低；"
-                         "慢通信域为组间检测，表示该组有效带宽相比其他组更低。")
+        if cards or groups:
+            card_text = "、".join(f"{label}({_pct(item.get('metric_value'))})"
+                                 for label, item in cards)
+            group_text = "、".join(f"{label}({_pct(item.get('metric_value'))})"
+                                  for label, item in groups)
+            lines.append(f"慢通信卡：{card_text or '无'}")
+            top = _top3_line([label for label, _ in cards])
+            if top:
+                lines.append(top)
+            lines.append(f"慢通信域：{group_text or '无'}")
+            top = _top3_line([label for label, _ in groups])
+            if top:
+                lines.append(top)
+            if level in ("level1", "cluster"):
+                lines.append("说明：慢通信卡为组内检测，表示该卡带宽相对同组其他 rank 较低；"
+                             "慢通信域为组间检测，表示该组有效带宽相比其他组更低。")
+        if link_items:
+            link_items = sorted(link_items,
+                                key=lambda it: -float(it.get("metric_value") or 0))
+            parts = []
+            for it in link_items:
+                trans = str(it.get("transport") or "").strip()
+                op = str(it.get("op") or "").strip()
+                tail = f"（{trans} {op}）" if (trans or op) else ""
+                parts.append(f"{it.get('display_key', '')}{tail}{_pct(it.get('metric_value'))}")
+            lines.append("慢链路：" + "、".join(parts))
+            top = _top3_line([str(it.get("display_key", "")) for it in link_items])
+            if top:
+                lines.append(top)
+            lines.append("说明：链路级检测按桶的 median/MAD 算 z，阈值 = 自适应 z(n) × comm 阈值；"
+                         "劣化指数 = 桶中位 / 最差带宽 = 1/(1+偏离)。")
         if pp_items:
             pp_text = "、".join(f"{label}({_ratio_pct(item.get('metric_value'))})"
                                for label, item in pp_items)
@@ -700,6 +720,8 @@ def render(detection: Dict, level: str, thresholds, metric_dir: str = "",
 
     lines.append("")
     lines.append("（阈值：" + _threshold_text(level, thresholds) + "）")
+    if detection.get("comm_link"):
+        lines.append("（链路级检测阈值：按桶样本量 n 自适应 z 阈值 × comm 阈值）")
 
     unevaluated = []
     if level == "cluster":
@@ -756,6 +778,15 @@ def _detection_from_report(data: Dict) -> Dict[str, List[Dict]]:
             comm_items.append({"display_key": key, "metric_value": entry.get("degradation")})
     if comm_items:
         det["comm"] = comm_items
+
+    links = ((comm.get("links") or {}).get("items")) or []
+    if links:
+        det["comm_link"] = [
+            {"display_key": f"{lk.get('parallel', '')}[{lk.get('src_rank')}→{lk.get('dst_rank')}]",
+             "metric_value": lk.get("degradation"),
+             "transport": lk.get("transport_type"), "op": lk.get("op")}
+            for lk in links if lk.get("degradation") is not None
+        ]
 
     pp_items = (comm.get("pp_comm") or {}).get("items") or []
     if pp_items:

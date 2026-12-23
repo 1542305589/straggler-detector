@@ -180,6 +180,20 @@ def build_report_payload(final_result: Dict[str, Dict[str, float]],
     if allowed("comm", "collective"):
         comm_metrics["collective"] = _metric_entry(
             "collective", {"groups": _comm_groups(fr.get("comm") or {}, parallels)})
+    link_detail = config.get_comm_link_detail()
+    if link_detail and link_detail.get("links") is not None:
+        comm_metrics["links"] = {
+            "note": "链路级检测",
+            "items": [
+                {"parallel": lk.get("domain"),
+                 "src_rank": lk.get("src"),
+                 "dst_rank": lk.get("dst"),
+                 "transport_type": lk.get("transport"),
+                 "op": lk.get("op"),
+                 "degradation": lk.get("degradation")}
+                for lk in (link_detail.get("links") or [])
+            ],
+        }
     if allowed("comm", "pp_comm"):
         comm_metrics["pp_comm"] = _metric_entry(
             "pp_comm", {"items": _pp_items(fr.get("pp_comm") or {})})
@@ -204,10 +218,14 @@ def build_report_payload(final_result: Dict[str, Dict[str, float]],
     out_th: Dict[str, Any] = {}
     if "compute" in faults and "compute" in th:
         out_th["compute"] = th["compute"]
-    if ("host" in faults or "memcpy" in faults) and "io" in th:
-        out_th["io/host"] = th["io"]
+    if "host" in faults and "cpu" in th:
+        out_th["cpu"] = th["cpu"]
+    if "memcpy" in faults and "memcpy" in th:
+        out_th["memcpy"] = th["memcpy"]
     if "comm" in faults and "comm" in th:
         out_th["comm"] = th["comm"]
+    if (config.get_comm_link_detail() or {}).get("links") is not None:
+        out_th["comm_link"] = f"adaptive_z(n)*{th.get('comm', 1.3):g}"
     if "pp_comm" in (faults.get("comm", {}).get("metrics") or {}) and "pp_comm" in th:
         out_th["pp_comm"] = th["pp_comm"]
 
@@ -242,6 +260,8 @@ def write_result(final_result: Dict[str, Dict[str, float]], parallels: Dict[str,
         for i, (key, value) in enumerate(kvs):
             if category == "pp_comm":
                 display_key = "[" + ", ".join(key.split(",")) + "]"
+            elif category == "comm_link":
+                display_key = summary_table._comm_link_label(key)
             elif is_group_category:
                 key_domain, ranks_key = summary_table._split_domain_key(key)
                 ranks = ranks_key.split(",")
@@ -266,6 +286,8 @@ def write_result(final_result: Dict[str, Dict[str, float]], parallels: Dict[str,
         {
             "compute": config.get_compute_threshold(),
             "io": config.get_io_threshold(),
+            "memcpy": config.get_memcpy_threshold(),
+            "cpu": config.get_cpu_threshold(),
             "comm": config.get_comm_threshold(),
             "pp_comm": config.PP_WAIT_RATIO_THRESHOLD * 100.0,
         },
@@ -337,18 +359,28 @@ def _ask_threshold(name: str, default: float) -> float:
         except ValueError:
             print("请输入一个数字")
 
-def confirm_thresholds(thresholds: tuple, keys: tuple = ("compute", "io", "comm")) -> tuple:
-    compute, io, comm = thresholds
+def confirm_thresholds(thresholds: tuple,
+                       keys: tuple = ("compute", "memcpy", "cpu", "comm")) -> tuple:
+    compute, io, comm = thresholds[0], thresholds[1], thresholds[2]
+    memcpy = thresholds[3] if len(thresholds) > 3 else io
+    cpu = thresholds[4] if len(thresholds) > 4 else io
     if not _is_interactive():
-        return (compute, io, comm)
+        return (compute, io, comm, memcpy, cpu)
     print("检测阈值设置（回车使用默认值）：")
     if "compute" in keys:
         compute = _ask_threshold("计算类阈值（KERNEL_AICORE / kernel_aivec）", compute)
-    if "io" in keys:
-        io = _ask_threshold("IO/CPU 类阈值（cpu / memcpy_async）", io)
+    if "memcpy" in keys:
+        memcpy = _ask_threshold("内存搬运类阈值（MEMCPY_ASYNC）", memcpy)
+    if "cpu" in keys:
+        cpu = _ask_threshold("CPU 类阈值（cpu / ZP_Host / cluster free）", cpu)
     if "comm" in keys:
-        comm = _ask_threshold("通信类阈值（comm / pp_comm）", comm)
-    return (compute, io, comm)
+        link_mode = (config.get_comm_link_detail() or {}).get("links") is not None
+        if link_mode:
+            comm = _ask_threshold(
+                "通信阈值 comm（链路级检测：链路级判定阈值 = 自适应 z(n) × comm，覆盖集合通信 + P2P 链路）", comm)
+        else:
+            comm = _ask_threshold("集合通信带宽阈值 comm（集合通信带宽检测）", comm)
+    return (compute, io, comm, memcpy, cpu)
 
 def confirm_no_align(default: bool = False) -> bool:
     if not _is_interactive():

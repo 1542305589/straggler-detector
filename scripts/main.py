@@ -24,6 +24,8 @@ def parse_args(args: list) -> Dict[str, Any]:
         'path': None,
         'compute': 1.3,
         'io': 2.5,
+        'memcpy': 2.5,
+        'cpu': 2.5,
         'comm': 1.3,
         'pp_comm': 5.0,
         'no_align': False,
@@ -43,7 +45,7 @@ def parse_args(args: list) -> Dict[str, Any]:
         key, val = parts[0], parts[1]
         if key == 'path':
             result['path'] = val
-        elif key in ('compute', 'io', 'comm', 'pp_comm', 'pp'):
+        elif key in ('compute', 'io', 'memcpy', 'cpu', 'comm', 'pp_comm', 'pp'):
             try:
                 f = float(val)
                 if f > 0:
@@ -194,12 +196,24 @@ def _process_colocate_root(input_path: str, worlds: List[dict], thresholds: tupl
             results[role] = {}
     return results
 
+def _has_link_matrix(level: str, job_path: str, db_files: list = None) -> bool:
+    """能否直接用 Matrix 表做链路级检测（能就不问 comm 阈值，也不回退两级带宽口径）。"""
+    try:
+        if level == "cluster":
+            return nodelevel_data_handler.has_cluster_link_matrix(job_path)
+        if level == "level1":
+            return nodelevel_data_handler.has_level1_link_matrix(job_path, db_files)
+    except Exception:
+        return False
+    return False
+
+
 def _threshold_ask_keys(level: str) -> tuple:
     if level == "cluster":
-        return ("compute", "io", "comm")
+        return ("compute", "cpu", "comm")
     if level == "levelnone":
-        return ("io", "comm")
-    return ("compute", "io", "comm")
+        return ("cpu", "comm")
+    return ("compute", "memcpy", "cpu", "comm")
 
 
 def _expected_categories(level: str) -> tuple:
@@ -255,7 +269,11 @@ def _metric_availability(level: str, step_data: dict, comm, parallels: dict,
         unavailable["pp_comm"] = f"缺少 {config.PP_WAIT_GAP_COLUMN} 指标"
 
     if level in ("level1", "cluster"):
-        if not (comm_metric or {}).get("card"):
+        cm = comm_metric or {}
+        if cm.get("mode") == "link":
+            if not cm.get("has_data"):
+                unavailable["comm"] = "缺少通信矩阵数据"
+        elif not cm.get("card"):
             unavailable["comm"] = "缺少通信带宽数据"
     elif level in ("level0", "levelnone"):
         if not config.get_has_named_domain():
@@ -480,9 +498,11 @@ def main():
     parsed = parse_args(args)
     # 调用方（agent / 脚本）已显式给出全部阈值时，不再交互式追问
     explicit = {a.split("=", 1)[0] for a in args if "=" in a}
-    skip_confirm = {"compute", "io", "comm"} <= explicit
+    skip_confirm = {"compute", "comm"} <= explicit and (
+        "io" in explicit or {"memcpy", "cpu"} <= explicit)
     input_path = parsed['path']
-    thresholds = (parsed['compute'], parsed['io'], parsed['comm'])
+    thresholds = (parsed['compute'], parsed['io'], parsed['comm'],
+                  parsed['memcpy'], parsed['cpu'])
     clean_mode = parsed['clean']
     config.set_comm_no_align(parsed['no_align'])
     config.PP_WAIT_RATIO_THRESHOLD = parsed['pp_comm'] / 100.0
@@ -494,7 +514,7 @@ def main():
     ):
         logger.error(f"[SLOWNODE ALGO] Invalid input (need a directory, or a cluster db file): {input_path}")
         sys.exit(1)
-    for name, v in zip(("compute", "io", "comm"), thresholds):
+    for name, v in zip(("compute", "io", "comm", "memcpy", "cpu"), thresholds):
         if v <= 0:
             logger.warning(f"[WARN] {name} threshold must be > 0. Please verify.")
     if os.path.isfile(input_path):
@@ -534,7 +554,8 @@ def main():
 
 def run_detection(input_path: str, compute: float = 1.3, io: float = 2.5, comm: float = 1.3,
                   skip_parsing: bool = False, clean: str = 'ask',
-                  no_align: bool = None) -> Dict[str, Dict[str, float]]:
+                  no_align: bool = None, memcpy: float = None,
+                  cpu: float = None) -> Dict[str, Dict[str, float]]:
     level = nodelevel_data_handler.detect_profiling_level(input_path)
     config.set_profiling_level(level)
     if no_align is not None:
@@ -543,7 +564,9 @@ def run_detection(input_path: str, compute: float = 1.3, io: float = 2.5, comm: 
         config.set_comm_no_align(utils.confirm_no_align())
     else:
         config.set_comm_no_align(False)
-    thresholds = (compute, io, comm)
+    thresholds = (compute, io, comm,
+                  memcpy if memcpy is not None else io,
+                  cpu if cpu is not None else io)
     colocate_worlds = _find_colocate_worlds(input_path)
     if colocate_worlds:
         logger.info(f"[SLOWNODE ALGO] 检测到 verl colocate：训练/rollout 分开检测 "

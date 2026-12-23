@@ -2,6 +2,7 @@ import csv
 import json
 import os
 import logging
+import math
 import re
 import sqlite3
 import statistics
@@ -525,10 +526,10 @@ def _load_level1_comm_rows(input_path: str, parallels: Dict[str, List[List[int]]
     return comm
 
 
-_COMM_ALGO = "two_level_v1"
+_COMM_ALGO = "link_v1"
 
 
-def _comm_metric_fingerprint(files, rank_set, parallels) -> Dict[str, Any]:
+def _comm_metric_fingerprint(files, rank_set, parallels, z_scale=None) -> Dict[str, Any]:
     entries = []
     for path in sorted(set(files)):
         try:
@@ -540,12 +541,15 @@ def _comm_metric_fingerprint(files, rank_set, parallels) -> Dict[str, Any]:
             "mtime_ns": st.st_mtime_ns,
             "size": st.st_size,
         })
-    return {
+    fp = {
         "algo": _COMM_ALGO,
         "files": entries,
         "rank_set": sorted(int(r) for r in (rank_set or [])),
         "parallels": parallels or {},
     }
+    if z_scale is not None:
+        fp["z_scale"] = round(float(z_scale), 6)
+    return fp
 
 
 def load_level1_comm_metric(input_path: str,
@@ -561,14 +565,19 @@ def load_level1_comm_metric(input_path: str,
             if os.path.exists(analysis_db):
                 analysis_dbs.append(analysis_db)
     rank_set = sorted({int(r) for gs in (parallels or {}).values() for g in gs for r in g})
-    fingerprint = _comm_metric_fingerprint(analysis_dbs, rank_set, parallels)
+    z_scale = config.get_comm_threshold()
+    fingerprint = _comm_metric_fingerprint(analysis_dbs, rank_set, parallels, z_scale)
     cached = db_utils.load_cache(cache_path, fingerprint, kind="comm_metric")
     if cached is not None:
         logger.info("[SLOWNODE ALGO] 通信指标缓存命中（level1）")
         return cached.get("metric") or {"card": {}, "group": {}, "singleton": []}
     start = time.monotonic()
-    rows = _load_level1_comm_rows(input_path, parallels)
-    metric = build_comm_metric(parallels, rows)
+    link_rows = _load_level1_link_rows(input_path, parallels)
+    if link_rows is not None:
+        metric = build_link_comm_metric(link_rows, parallels, z_scale)
+    else:
+        rows = _load_level1_comm_rows(input_path, parallels)
+        metric = build_comm_metric(parallels, rows)
     logger.info(f"[SLOWNODE ALGO] level1 通信指标计算耗时 {time.monotonic() - start:.3f}s")
     db_utils.save_cache(cache_path, fingerprint, "comm_metric", _COMM_ALGO, {"metric": metric})
     return metric
@@ -939,14 +948,19 @@ def load_cluster_comm_metric(db_path: str,
     if config.get_output_path():
         cache_path = os.path.join(config.get_output_path(), "comm_metric.json")
     rank_set = sorted({int(r) for gs in (parallels or {}).values() for g in gs for r in g})
-    fingerprint = _comm_metric_fingerprint([db_path], rank_set, parallels)
+    z_scale = config.get_comm_threshold()
+    fingerprint = _comm_metric_fingerprint([db_path], rank_set, parallels, z_scale)
     cached = db_utils.load_cache(cache_path, fingerprint, kind="comm_metric")
     if cached is not None:
         logger.info("[SLOWNODE ALGO] 通信指标缓存命中（cluster）")
         return cached.get("metric") or {"card": {}, "group": {}, "singleton": []}
     start = time.monotonic()
-    rows = _load_cluster_comm_rows(db_path, parallels)
-    metric = build_comm_metric(parallels, rows)
+    link_rows = _load_cluster_link_rows(db_path, parallels)
+    if link_rows is not None:
+        metric = build_link_comm_metric(link_rows, parallels, z_scale)
+    else:
+        rows = _load_cluster_comm_rows(db_path, parallels)
+        metric = build_comm_metric(parallels, rows)
     logger.info(f"[SLOWNODE ALGO] cluster 通信指标计算耗时 {time.monotonic() - start:.3f}s")
     if metric.get("card"):
         # 没有任何通信数据时不落缓存，避免上层判定"无法检测"时创建空的 detection_output/
@@ -959,3 +973,286 @@ def load_cluster_comm(db_path: str):
     """兼容旧调用：返回 (parallels, per-op rows)。"""
     parallels = load_cluster_parallels(db_path)
     return parallels, _load_cluster_comm_rows(db_path, parallels)
+
+
+# ---------------- 链路级检测（level1 / cluster 的 Matrix 表） ----------------
+
+def _link_is_intra(src: int, dst: int) -> bool:
+    rm = config.get_rank_device_map() or {}
+    hs = (rm.get(str(src)) or {}).get("host_name")
+    hd = (rm.get(str(dst)) or {}).get("host_name")
+    if hs and hd:
+        return hs == hd
+    return (int(src) // 16) == (int(dst) // 16)
+
+
+def _link_fine_key(r: Dict[str, Any]):
+    """细桶：(op_type, transport, log2(size), src, dst, src-dst)，不分 domain。"""
+    try:
+        lg = int(round(math.log2(max(float(r.get("size") or 0.0), 1e-9) * 1024 * 1024)))
+    except (TypeError, ValueError):
+        lg = 0
+    src = int(r.get("src") or 0)
+    dst = int(r.get("dst") or 0)
+    return (str(r.get("op") or ""), str(r.get("transport") or ""), lg,
+            src, dst, src - dst)
+
+
+def _link_coarse_key(r: Dict[str, Any]):
+    """粗桶（细桶样本太少时退化）：(op_type, transport, log2(size), is_intra)，不分 domain。"""
+    try:
+        lg = int(round(math.log2(max(float(r.get("size") or 0.0), 1e-9) * 1024 * 1024)))
+    except (TypeError, ValueError):
+        lg = 0
+    return (str(r.get("op") or ""), str(r.get("transport") or ""), lg,
+            bool(_link_is_intra(int(r.get("src") or 0), int(r.get("dst") or 0))))
+
+
+def _analysis_db_has_matrix(analysis_db: str) -> bool:
+    if not os.path.exists(analysis_db):
+        return False
+    try:
+        con = db_utils.open_readonly_db(analysis_db)
+        cur = con.cursor()
+        row = cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='CommAnalyzerMatrix'"
+        ).fetchone()
+        if not row:
+            con.close()
+            return False
+        n = cur.execute("SELECT COUNT(*) FROM CommAnalyzerMatrix").fetchone()[0]
+        con.close()
+        return n and n > 0
+    except Exception as e:
+        logger.warning(f"[SLOWNODE ALGO] 读取 {analysis_db} 失败：{e}")
+        return False
+
+
+def has_cluster_link_matrix(db_path: str) -> bool:
+    return _sqlite_has_tables(db_path, ("ClusterCommunicationMatrix",))
+
+
+def has_level1_link_matrix(input_path: str, db_files: Optional[List[str]] = None) -> bool:
+    if db_files:
+        for db in db_files:
+            analysis_db = os.path.join(os.path.dirname(os.path.abspath(db)), "analysis.db")
+            if _analysis_db_has_matrix(analysis_db):
+                return True
+        return False
+    for root, _dirs, files in os.walk(input_path):
+        if any(fn.startswith("ascend_pytorch_profiler_") and fn.endswith(".db") for fn in files):
+            analysis_db = os.path.join(root, "analysis.db")
+            if _analysis_db_has_matrix(analysis_db):
+                return True
+    return False
+
+
+def _load_cluster_link_rows(db_path: str,
+                            parallels: Dict[str, List[List[int]]]) -> Optional[List[Dict[str, Any]]]:
+    """读 cluster db 的 ClusterCommunicationMatrix -> 链路级记录（无表返回 None 走旧口径回退）。"""
+    start = time.monotonic()
+    con = db_utils.open_readonly_db(db_path)
+    cur = con.cursor()
+    if not _cursor_has_table(cur, "ClusterCommunicationMatrix"):
+        con.close()
+        return None
+    g2pg, _parallels = cluster_group_map(cur, db_path)
+    rows: List[Dict[str, Any]] = []
+    try:
+        q = (
+            "SELECT step, hccl_op_name, group_name, src_rank, dst_rank, transport_type, "
+            "transit_size, bandwidth FROM ClusterCommunicationMatrix "
+            "WHERE hccl_op_name LIKE '%-total' AND transport_type <> 'LOCAL'"
+        )
+        for step, op, gname, src, dst, tt, sz, bw in cur.execute(q):
+            try:
+                src_i, dst_i = int(float(src)), int(float(dst))
+            except (TypeError, ValueError):
+                continue
+            sz_f = float(sz or 0.0)
+            bw_f = float(bw or 0.0)
+            if sz_f < config.LINK_MIN_SIZE_MB or bw_f <= 0:
+                continue
+            op_type = str(op or "").split("-total")[0].strip().lower()
+            if not op_type:
+                continue
+            domain = g2pg.get(gname) or "default_group"
+            rows.append({
+                "domain": domain, "op": op_type, "transport": str(tt or ""),
+                "step": str(step or ""), "src": src_i, "dst": dst_i,
+                "size": sz_f, "bw": bw_f,
+            })
+    except Exception as e:
+        logger.warning(f"[SLOWNODE ALGO] 读取 ClusterCommunicationMatrix 失败：{e}")
+        rows = []
+    con.close()
+    logger.info(f"[SLOWNODE ALGO] cluster 链路级记录：{len(rows)} 条，"
+                f"耗时 {time.monotonic() - start:.3f}s")
+    return rows
+
+
+def _load_level1_link_rows(input_path: str,
+                           parallels: Dict[str, List[List[int]]]) -> Optional[List[Dict[str, Any]]]:
+    """读每个 master 的 analysis.db 的 CommAnalyzerMatrix -> 链路级记录（无表返回 None 走旧口径回退）。"""
+    start = time.monotonic()
+    rank_domains: Dict[int, set] = {}
+    for domain, groups in (parallels or {}).items():
+        for g in groups:
+            for r in g:
+                rank_domains.setdefault(int(r), set()).add(domain)
+    rows: List[Dict[str, Any]] = []
+    seen = set()
+    found_matrix = False
+    for root, _dirs, files in os.walk(input_path):
+        if not any(fn.startswith("ascend_pytorch_profiler_") and fn.endswith(".db") for fn in files):
+            continue
+        analysis_db = os.path.join(root, "analysis.db")
+        if not os.path.exists(analysis_db):
+            continue
+        try:
+            con = db_utils.open_readonly_db(analysis_db)
+            cur = con.cursor()
+            if not _cursor_has_table(cur, "CommAnalyzerMatrix"):
+                con.close()
+                continue
+            found_matrix = True
+            q = (
+                "SELECT step, hccl_op_name, src_rank, dst_rank, transport_type, "
+                "transit_size, bandwidth FROM CommAnalyzerMatrix "
+                "WHERE hccl_op_name LIKE '%-total' AND transport_type <> 'LOCAL'"
+            )
+            for step, op, src, dst, tt, sz, bw in cur.execute(q):
+                try:
+                    src_i, dst_i = int(float(src)), int(float(dst))
+                except (TypeError, ValueError):
+                    continue
+                sz_f = float(sz or 0.0)
+                bw_f = float(bw or 0.0)
+                if sz_f < config.LINK_MIN_SIZE_MB or bw_f <= 0:
+                    continue
+                op_type = str(op or "").split("-total")[0].strip().lower()
+                if not op_type:
+                    continue
+                domains = sorted(rank_domains.get(src_i) or {"default_group"})
+                domain = domains[0] if domains else "default_group"
+                key = (op_type, str(tt or ""), str(step or ""), src_i, dst_i)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append({
+                    "domain": domain, "op": op_type, "transport": str(tt or ""),
+                    "step": str(step or ""), "src": src_i, "dst": dst_i,
+                    "size": sz_f, "bw": bw_f,
+                })
+            con.close()
+        except Exception as e:
+            logger.warning(f"[SLOWNODE ALGO] 读取 {analysis_db} 的 CommAnalyzerMatrix 失败：{e}")
+            continue
+    if not found_matrix:
+        return None
+    logger.info(f"[SLOWNODE ALGO] level1 链路级记录：{len(rows)} 条，"
+                f"耗时 {time.monotonic() - start:.3f}s")
+    return rows
+
+
+def build_link_comm_metric(rows: Optional[List[Dict[str, Any]]],
+                           parallels: Optional[Dict[str, List[List[int]]]] = None,
+                           z_scale: Optional[float] = None) -> Dict[str, Any]:
+    """链路级检测：按桶 (domain, op_type, transport, log2(size), is_intra) 算 median/MAD，
+    每条记录 z = 0.6745*(bw-median)/MAD，z < -thr(n) 判异常（thr 按 n 查表）。
+
+    返回 {"mode": "link", "has_data": bool, "links": [...], "card": {...}, "group": {...},
+          "singleton": [], "record_count": int, "bucket_count": int}
+      links —— 异常链路（按最差 z 升序），degradation = 桶中位 / 最差带宽 = 1/(1+偏离)
+      card  —— 异常链路 src rank 的劣化指数（慢通信卡）
+      group —— 异常链路所在并行组的最大劣化指数（慢通信域）
+    """
+    scale = float(z_scale) if z_scale and float(z_scale) > 0 else 1.0
+    metric: Dict[str, Any] = {
+        "mode": "link", "has_data": bool(rows), "links": [],
+        "card": {}, "group": {}, "singleton": [],
+        "record_count": len(rows or []), "bucket_count": 0,
+        "z_scale": scale,
+    }
+    if not rows:
+        return metric
+    # 先按细桶 (op_type, transport, log2(size), src, dst, src-dst) 分；
+    # 桶内样本不足 LINK_FINE_MIN_N 时退化到粗桶 (op_type, transport, log2(size), is_intra)
+    fine: Dict[Any, List[Dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        fine[_link_fine_key(r)].append(r)
+    buckets: Dict[Any, List[Dict[str, Any]]] = defaultdict(list)
+    for fk, v in fine.items():
+        if len(v) >= config.LINK_FINE_MIN_N:
+            buckets[fk].extend(v)
+        else:
+            for r in v:
+                buckets[_link_coarse_key(r)].append(r)
+    metric["bucket_count"] = len(buckets)
+    abnormal = []
+    for key, v in buckets.items():
+        n = len(v)
+        bws = [float(x.get("bw") or 0.0) for x in v]
+        med = statistics.median(bws)
+        if med <= 0:
+            continue
+        mad = statistics.median([abs(x - med) for x in bws])
+        mad_eff = max(mad, config.LINK_MAD_FLOOR_RATIO * med)
+        thr = config.link_z_threshold(n) * scale
+        for x in v:
+            z = 0.6745 * (float(x.get("bw") or 0.0) - med) / mad_eff
+            if z < -thr:
+                abnormal.append((z, x, med, mad_eff, n, thr))
+    if not abnormal:
+        return metric
+    key_steps = defaultdict(set)
+    for r in rows:
+        key_steps[(r.get("domain"), r.get("src"), r.get("dst"),
+                   r.get("transport"), r.get("op"))].add(r.get("step"))
+    lk = defaultdict(list)
+    for z, x, med, mad_eff, n, thr in abnormal:
+        lk_key = (x.get("domain"), x.get("src"), x.get("dst"),
+                  x.get("transport"), x.get("op"))
+        lk[lk_key].append((z, x, med, mad_eff, n, thr))
+    links = []
+    for lk_key, v in lk.items():
+        z, x, med, mad_eff, n, thr = min(v, key=lambda t: t[0])
+        steps = sorted({t[1].get("step") for t in v})
+        total = len(key_steps.get(lk_key) or ())
+        bw = float(x.get("bw") or 0.0)
+        links.append({
+            "domain": x.get("domain"), "src": int(x.get("src")),
+            "dst": int(x.get("dst")), "transport": x.get("transport"),
+            "op": x.get("op"),
+            "steps": len(steps), "total_steps": total,
+            "worst_bw": round(bw, 4),
+            "worst_z": round(z, 2),
+            "deviation": round((bw - med) / med, 4) if med > 0 else 0.0,
+            "bucket_median": round(med, 4),
+            "mad_pct": round(mad_eff / med * 100, 2) if med > 0 else 0.0,
+            "n": n, "z_threshold": thr,
+            "degradation": round(med / bw, 3) if bw > 0 else 0.0,
+        })
+    links.sort(key=lambda d: d["worst_z"])
+    metric["links"] = links
+    card = {}
+    for lk_item in links:
+        dom = lk_item["domain"]
+        src = str(lk_item["src"])
+        deg = lk_item["degradation"]
+        cur = card.setdefault(dom, {})
+        if src not in cur or deg > cur[src]:
+            cur[src] = deg
+    metric["card"] = card
+    group = {}
+    for lk_item in links:
+        dom = lk_item["domain"]
+        for g in (parallels or {}).get(dom) or []:
+            gl = [int(x) for x in g]
+            if lk_item["src"] in gl:
+                gkey = _comm_group_key(gl)
+                cur = group.setdefault(dom, {})
+                if gkey not in cur or lk_item["degradation"] > cur[gkey]:
+                    cur[gkey] = lk_item["degradation"]
+    metric["group"] = group
+    return metric

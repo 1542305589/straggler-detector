@@ -131,7 +131,7 @@ def detect_cluster_step_metrics(
     if compute_threshold is None:
         compute_threshold = config.get_compute_threshold()
     if io_threshold is None:
-        io_threshold = config.get_io_threshold()
+        io_threshold = config.get_cpu_threshold()
     by_step: Dict[int, Dict[int, Dict[str, float]]] = {}
     for step, rank, metrics in rows:
         by_step.setdefault(int(step), {})[int(rank)] = metrics
@@ -333,7 +333,7 @@ def get_slow_host_ranks_by_homogenize(
                 ranks_data.append(val)
     labels = process_cpu_data_by_node(have_data_ranks, ranks_data)
     abnormal_ranks, rank_deg_severitys = kmeans_detector.general_anomaly_detection(
-        have_data_ranks, ranks_data, config.get_io_threshold()
+        have_data_ranks, ranks_data, config.get_cpu_threshold()
     )
     label_of_rank = {r: labels[i] for i, r in enumerate(have_data_ranks)}
     node_deg = {}
@@ -435,6 +435,29 @@ def detect_slow_domain_by_bandwidth(
             max_deg = max(op_degs.values())
             local_result.add_group("comm", groups[gi], max_deg)
 
+def apply_link_comm_metric(
+    parallels: Dict[str, List[List[int]]],
+    metric: Dict[str, Any],
+    local_result: config.DegradationData,
+):
+    """链路级检测结果 -> 慢通信卡（异常链路 src rank）/ 慢通信域（所在组）+ 链路明细。"""
+    links = (metric or {}).get("links") or []
+    config.set_comm_link_detail({
+        "links": links,
+        "record_count": (metric or {}).get("record_count"),
+        "bucket_count": (metric or {}).get("bucket_count"),
+    })
+    if not links:
+        return
+    for lk in links:
+        dom = lk.get("domain") or ""
+        src = int(lk.get("src"))
+        dst = int(lk.get("dst"))
+        deg = float(lk.get("degradation") or 1.0)
+        local_result.add_link("comm_link", src, dst, deg, dom,
+                              lk.get("transport"), lk.get("op"))
+
+
 def apply_comm_metric(
     parallels: Dict[str, List[List[int]]],
     metric: Dict[str, Any],
@@ -443,6 +466,10 @@ def apply_comm_metric(
 ):
     """用预计算的通信指标做异常判定（Level-1 组内逐卡 / Level-2 组间逐组）。"""
     config.set_comm_two_level_detail(None)
+    config.set_comm_link_detail(None)
+    if (metric or {}).get("mode") == "link":
+        apply_link_comm_metric(parallels, metric, local_result)
+        return
     if threshold is None:
         threshold = config.get_comm_threshold()
     if threshold <= 0:

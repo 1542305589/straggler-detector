@@ -9,6 +9,7 @@ CATEGORY_DISPLAY = {
     "memcpy_async": "MEMCPY_ASYNC",
     "computing_load": "computing",
     "comm": "comm",
+    "comm_link": "comm_link",
     "pp_comm": "pp_comm",
     "cpu": "cpu",
 }
@@ -77,9 +78,21 @@ def _rank_to_device(rank: int) -> str:
     info = config.get_rank_device_map().get(str(rank))
     if info:
         hn = info.get("host_name") or "?"
-        nid = info.get("npu_id") or "?"
+        nid = info.get("npu_id")
+        nid = "?" if nid is None or nid == "" else str(nid)
         return f"{hn}:Device{nid}"
     return f"rank{rank}"
+
+
+def comm_link_device(key) -> str:
+    """链路 key = domain:src→dst:transport:op → 两端物理设备"""
+    parts = str(key).split(":")
+    link = parts[1] if len(parts) > 1 else ""
+    try:
+        ranks = [int(x) for x in link.split("→")]
+    except (TypeError, ValueError):
+        return "-"
+    return ", ".join(_rank_to_device(r) for r in ranks)
 
 def _truncate_display(text: str, limit: int = DEVICE_DISPLAY_LIMIT) -> str:
     suffix = "..."
@@ -106,6 +119,21 @@ def _summary_cells(category: str, items: dict, parallels: dict = None):
             dev_parts.append(", ".join(_rank_to_device(r) for r in ranks))
         cards_str = "，".join(cards_parts)
         deg_str = "，".join(deg_parts)
+    elif category == "comm_link":
+        cards_parts = []
+        deg_parts = []
+        dev_parts = []
+        for key, val in sorted_items:
+            label = _comm_link_label(key)
+            cards_parts.append(label)
+            deg_parts.append(f"{label}:{val:g}")
+            parts = str(key).split(":")
+            ranks = [int(x) for x in parts[1].split("→")] if len(parts) > 1 and "→" in parts[1] else []
+            dev_parts.append(", ".join(_rank_to_device(r) for r in ranks) if ranks else "-")
+        cards_str = "，".join(cards_parts)
+        deg_str = "，".join(deg_parts)
+        dev_str = _truncate_display("; ".join(dev_parts))
+        return cards_str, deg_str, dev_str
     elif category == "comm":
         cards_parts = []
         deg_parts = []
@@ -145,7 +173,20 @@ def _summary_cells(category: str, items: dict, parallels: dict = None):
     dev_str = _truncate_display("; ".join(dev_parts))
     return cards_str, deg_str, dev_str
 
+def _comm_link_label(key) -> str:
+    """链路 key = domain:src→dst:transport:op → 'domain[src→dst] transport op'"""
+    parts = str(key).split(":")
+    domain = parts[0] if parts else ""
+    link = parts[1] if len(parts) > 1 else ""
+    transport = parts[2] if len(parts) > 2 else ""
+    op = parts[3] if len(parts) > 3 else ""
+    head = f"{domain}[{link}]" if domain else f"[{link}]"
+    return f"{head} {transport} {op}".strip()
+
+
 def _item_label(category: str, key, parallels: dict = None) -> str:
+    if category == "comm_link":
+        return _comm_link_label(key)
     if category == "comm":
         key_domain, ranks_key = _split_domain_key(key)
         ranks = _parse_ranks_from_key(key)
@@ -165,7 +206,7 @@ def build_summary_table(result: dict, parallels: dict = None, step_data: dict = 
     headers = ["类别", "异常点位", "劣化指数", "劣化阈值"]
     ordered_categories = [
         "KERNEL_AICORE", "kernel_aivec", "memcpy_async", "computing_load",
-        "comm", "pp_comm", "cpu",
+        "comm", "comm_link", "pp_comm", "cpu",
     ]
     known = set(ordered_categories)
     dynamic = [c for c in result.keys() if c not in known]
@@ -173,7 +214,8 @@ def build_summary_table(result: dict, parallels: dict = None, step_data: dict = 
     rows = []
     threshold = {
         "compute": config.get_compute_threshold(),
-        "io": config.get_io_threshold(),
+        "memcpy": config.get_memcpy_threshold(),
+        "cpu": config.get_cpu_threshold(),
         "comm": config.get_comm_threshold(),
     }
     for category in all_categories:
@@ -183,9 +225,16 @@ def build_summary_table(result: dict, parallels: dict = None, step_data: dict = 
         if category == "pp_comm":
             th_str = f">{config.PP_WAIT_RATIO_THRESHOLD * 100:g}%"
         elif category == "comm":
-            th_str = f"{threshold['comm']:g}x"
-        elif category in config.IO_CATEGORIES:
-            th_str = f"{threshold['io']:g}x"
+            if (config.get_comm_link_detail() or {}).get("links") is not None:
+                th_str = f"adaptive z×{threshold['comm']:g}"
+            else:
+                th_str = f"{threshold['comm']:g}x"
+        elif category == "comm_link":
+            th_str = f"adaptive z×{threshold['comm']:g}"
+        elif category == "memcpy_async":
+            th_str = f"{threshold['memcpy']:g}x"
+        elif category == "cpu":
+            th_str = f"{threshold['cpu']:g}x"
         else:
             th_str = f"{threshold['compute']:g}x"
         category_str = CATEGORY_DISPLAY.get(category, category)

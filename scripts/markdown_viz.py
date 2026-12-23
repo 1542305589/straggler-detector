@@ -182,8 +182,63 @@ def _render_comm_two_level_detail(detail: Dict[str, Any]) -> str:
     lines.append("")
     return "\n".join(lines)
 
+def _render_comm_link_detail(detail: Dict[str, Any]) -> str:
+    links = detail.get("links") or []
+    if not links:
+        return ""
+    lines = []
+    lines.append("")
+    lines.append(_sep_line("慢通信链路（链路级检测）", 70))
+    lines.append("")
+    lines.append(
+        f"  记录 {detail.get('record_count', 0)} 条，桶 {detail.get('bucket_count', 0)} 个；"
+        f"按桶 (domain, op_type, transport, log2(size), is_intra) 的 median/MAD 算 z，"
+        f"z < -阈值(n) 判异常（阈值按 n 查表）")
+    lines.append("  劣化指数 = 桶中位 / 最差带宽 = 1 / (1 + 偏离)")
+    lines.append("  列说明：")
+    lines.append("    检出steps/总steps = 该链路被检出的 step 数 / 该链路出现过的 step 数（各 rank 的 step 可能错位）")
+    lines.append("    最差带宽 = 检出记录中的最小带宽；最差Z = 0.6745×(最差带宽−桶中位)/MAD")
+    lines.append("    偏离% = (最差带宽−桶中位)/桶中位×100%；桶中位 = 桶内带宽中位数；MAD% = MAD/桶中位")
+    lines.append("    n = 桶内样本数；阈值 = 自适应 z(n) × comm 阈值；劣化 = 桶中位/最差带宽")
+    lines.append("")
+    lines.append(
+        "  " + summary_table._disp_ljust("链路", 12)
+        + summary_table._disp_ljust("类型", 6)
+        + summary_table._disp_ljust("算子", 10)
+        + summary_table._disp_ljust("检出/总steps", 12)
+        + _disp_rjust("最差带宽", 10)
+        + _disp_rjust("最差Z", 10)
+        + _disp_rjust("偏离%", 9)
+        + _disp_rjust("桶中位", 10)
+        + _disp_rjust("MAD%", 8)
+        + _disp_rjust("n", 5)
+        + _disp_rjust("阈值", 8)
+        + _disp_rjust("劣化", 8))
+    for lk in links:
+        link = f"{lk.get('src')}→{lk.get('dst')}"
+        steps = f"{lk.get('steps')}/{lk.get('total_steps')}"
+        lines.append(
+            "  " + summary_table._disp_ljust(link, 12)
+            + summary_table._disp_ljust(str(lk.get("transport", "")), 6)
+            + summary_table._disp_ljust(str(lk.get("op", "")), 10)
+            + summary_table._disp_ljust(steps, 12)
+            + _disp_rjust(f"{lk.get('worst_bw', 0):.2f}", 10)
+            + _disp_rjust(f"{lk.get('worst_z', 0):.2f}", 10)
+            + _disp_rjust(f"{lk.get('deviation', 0) * 100:.1f}%", 9)
+            + _disp_rjust(f"{lk.get('bucket_median', 0):.2f}", 10)
+            + _disp_rjust(f"{lk.get('mad_pct', 0):.2f}%", 8)
+            + _disp_rjust(str(lk.get("n", 0)), 5)
+            + _disp_rjust(f"{lk.get('z_threshold', 0):.2f}", 8)
+            + _disp_rjust(f"{lk.get('degradation', 0):.3g}x", 8))
+    lines.append("")
+    return "\n".join(lines)
+
+
 def _comm_two_level_section(detection_result: Optional[Dict[str, Dict[str, float]]],
                             parallels: Dict[str, List[List[int]]]) -> str:
+    link_detail = config.get_comm_link_detail()
+    if link_detail and link_detail.get("links") is not None:
+        return _render_comm_link_detail(link_detail)
     detail = config.get_comm_two_level_detail()
     if detail and (detail.get("level1") or detail.get("level2")):
         return _render_comm_two_level_detail(detail)
@@ -396,6 +451,8 @@ def _comm_bandwidth_overview(
 def _category_threshold(category: str) -> str:
     if category == "pp_comm":
         return f">{config.PP_WAIT_RATIO_THRESHOLD * 100:g}%"
+    if category == "comm_link":
+        return f"adaptive z×{config.get_comm_threshold():g}"
     return f"{config.get_threshold_for_category(category):g}x"
 CATEGORY_DESC = {
     "KERNEL_AICORE": "所有 KERNEL_AICORE 算子的平均时间",
@@ -403,6 +460,7 @@ CATEGORY_DESC = {
     "memcpy_async": "所有 MEMCPY_ASYNC 算子的平均时间",
     "computing_load": "cluster 单文件：ClusterStepTraceTime 中 rank 的 computing 聚合值（含 MIX/AICPU 等），仅作混合负载粗筛",
     "comm": "各通信域 {domain}_{opType}_{count} 带宽聚类",
+    "comm_link": "链路级检测：按桶的 median/MAD 算 z，阈值 = 自适应 z(n) × comm 阈值；劣化指数 = 桶中位 / 最差带宽 = 1/(1+偏离)",
     "pp_comm": "PP 点对点结束→下一次集合通信结束的间隔，按比较域逐 rank 比较（占会话比例），按 PP 通信组上报",
     "cpu": "Host 级 stall 粗筛：level0/level1 用 ZP_Host；cluster 单文件用 ClusterStepTraceTime.free（按物理节点汇总，仅作粗筛）",
 }
@@ -423,7 +481,13 @@ def _detection_summary(
         items = detection_result.get(category) or {}
         name = summary_table.CATEGORY_DISPLAY.get(category, category)
         th = _category_threshold(category)
-        if items:
+        if category == "comm_link" and items:
+            # 链路级：一行一条链路，避免摘要表被超长单元格撑爆
+            for key, val in sorted(items.items(), key=lambda x: -x[1]):
+                label = summary_table._item_label("comm_link", key, parallels)
+                dev = summary_table.comm_link_device(key)
+                rows.append([name, "异常", th, label, f"{val:g}", dev])
+        elif items:
             cards_str, deg_str, dev_str = summary_table._summary_cells(
                 category, items, parallels)
             rows.append([name, "异常", th, cards_str, deg_str, dev_str or "-"])
@@ -443,8 +507,9 @@ def _detection_summary(
                          + ": " + CATEGORY_DESC[category])
     lines.append("")
     lines.append(
-        f"  总 Rank 数: {len(valid_ranks)}  |  阈值(计算/IO/通信): "
-        f"{config.get_compute_threshold():g}/{config.get_io_threshold():g}/{config.get_comm_threshold():g}"
+        f"  总 Rank 数: {len(valid_ranks)}  |  阈值(计算/内存搬运/CPU/通信): "
+        f"{config.get_compute_threshold():g}/{config.get_memcpy_threshold():g}/"
+        f"{config.get_cpu_threshold():g}/{config.get_comm_threshold():g}"
     )
     return "\n".join(lines)
 

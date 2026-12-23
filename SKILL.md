@@ -1,6 +1,6 @@
 ---
 name: straggler-detector
-description: Detect slow nodes (stragglers) in AI training/inference clusters from Ascend PyTorch Profiler .db files. Use when the user wants to run slow-node/亚健康 detection, parse ascend_pytorch_profiler_*.db files, identify slow computing cards (KERNEL_AICORE), slow communication domains (comm), slow CPU cards (cpu), or analyze compute/IO/communication metric breakdown across ranks. Performs KMeans + Z-score + elbow general anomaly detection over metric classes and produces a joint failure analysis report.
+description: Joint multi-class slow-node (straggler) detection across compute, collective/PP communication, Host, and memcpy metrics for levelnone/level0/level1/cluster data. Self-contained (no msprof-analyze dependency); covers levelnone and level0/cluster data that msprof-analyze cannot parse, plus PP wait, memcpy, and verl colocate (training/rollout). Use as a first-pass triage when the fault category is unknown; hand off to specialized skills for deep dive. Do not use for pure fast/slow-rank sorting, pure communication-bandwidth analysis, CPU binding, or scheduling root-cause analysis; prefer ascend-cluster-fast-slow-rank-detector / ascend-communication-analysis for those. Only supports the data levels/formats implemented here; data outside this skill's implementation is not covered.
 ---
 
 # straggler-detector
@@ -14,15 +14,6 @@ Slow Node Detection 算法，用于检测 AI 训练/推理集群中的慢节点�
 
 用户通常用**自然语言**描述问题（例如「部分卡明显偏慢、step 耗时变高，看看是哪里拖慢了性能」），
 **不需要用户自己写代码或敲命令**——由 agent 识别意图后按本文件的流程执行。
-
-**走「检测流程」**（跑检测 / 重新检测 / 解析 `.db`）——用户需要：
-- 执行慢节点 / 亚健康检测分析
-- 解析 Ascend PyTorch Profiler 的 `.db` 文件
-- 识别慢计算卡、慢通信域、慢 CPU 卡
-- 看各卡在通信类 / 计算类 / IO 类指标下的耗时分布与异常
-
-**走「结果分析层」**（不重跑检测，只解读已有结果）——用户说：
-- 分析检测结果 / 为什么慢 / 根因是什么 / 谁慢
 
 ## 检测结论（自然语言）
 
@@ -72,7 +63,7 @@ Slow Node Detection 算法，用于检测 AI 训练/推理集群中的慢节点�
 
 ```bash
 cd <本 skill 目录>          # SKILL.md 所在目录
-python scripts/main.py path=/path/to/data compute=1.3 io=2.5 comm=1.3 pp_comm=5 clean=ask
+python scripts/main.py path=/path/to/data compute=1.3 memcpy=2.5 cpu=2.5 comm=1.3 pp_comm=5 clean=ask
 # 可选：追加 no-align 关闭慢通信带宽的跨 rank 对齐
 ```
 
@@ -81,7 +72,7 @@ agent 调用时使用本 skill 自身的目录，**不要写死任何绝对路�
 ### 命令行执行
 
 ```bash
-python scripts/main.py path=/path/to/data compute=1.3 io=2.5 comm=1.3 pp_comm=5 clean=ask
+python scripts/main.py path=/path/to/data compute=1.3 memcpy=2.5 cpu=2.5 comm=1.3 pp_comm=5 clean=ask
 ```
 
 参数说明：
@@ -89,8 +80,9 @@ python scripts/main.py path=/path/to/data compute=1.3 io=2.5 comm=1.3 pp_comm=5 
 |------|------|--------|
 | `path` | 数据目录，或 cluster db 单文件（文件名不限，含 `CommunicationGroupMapping`/`ClusterCommunicationBandwidth` 表即可）（必需） | - |
 | `compute` | 计算类阈值（KERNEL_AICORE / kernel_aivec） | 1.3 |
-| `io` | IO/CPU 类阈值（cpu / memcpy_async） | 2.5 |
-| `comm` | 集合通信阈值（**只作用于 comm**） | 1.3 |
+| `memcpy` | 内存搬运类阈值（MEMCPY_ASYNC） | 2.5 |
+| `cpu` | CPU 类阈值（cpu / ZP_Host / cluster free） | 2.5 |
+| `comm` | 通信阈值（**只作用于 comm，集合通信 + P2P 链路**） | 1.3 |
 | `pp_comm` | PP 点对点通信等待占比阈值（百分比，只作用于 pp_comm） | 5 |
 | `clean` | `yes`/`no`/`ask`：是否清理中间数据并重新解析 | `ask` |
 | `no-align` | 关闭慢通信带宽的跨 rank 对齐（裸参，或 `no-align=true`） | 关（跨 rank 对齐） |
@@ -101,7 +93,7 @@ python scripts/main.py path=/path/to/data compute=1.3 io=2.5 comm=1.3 pp_comm=5 
 
 ```python
 import main
-result = main.run_detection("/path/to/data", compute=1.3, io=2.5, comm=1.3, clean="ask", no_align=False)
+result = main.run_detection("/path/to/data", compute=1.3, memcpy=2.5, cpu=2.5, comm=1.3, clean="ask", no_align=False)
 ```
 
 ## 执行规则（重要）
@@ -123,23 +115,29 @@ result = main.run_detection("/path/to/data", compute=1.3, io=2.5, comm=1.3, clea
 每次执行检测前，**必须依次询问以下参数**，等用户明确答复后再执行，**禁止跳过询问环节**：
 
 1. **四组检测阈值**——**逐个询问**（一次只问一个阈值，禁止把多个阈值合成一个问题）：
-   - 计算类阈值 `compute`（作用于 KERNEL_AICORE / kernel_aivec），固定候选：`1.3`（默认）
-   - IO/CPU 类阈值 `io`（作用于 memcpy_async / cpu），固定候选：`2.5`（默认）
-   - 集合通信阈值 `comm`（**只作用于 comm，不含 pp_comm**），固定候选：`1.3`（默认）
+   - 计算类阈值 `compute`（作用于 KERNEL_AICORE / kernel_aivec；`cluster` 级别用于 computing_load），固定候选：`1.3`（默认）
+   - 内存搬运类阈值 `memcpy`（作用于 MEMCPY_ASYNC），固定候选：`2.5`（默认）
+   - CPU 类阈值 `cpu`（作用于 cpu（ZP_Host）；`cluster` 级别用于 cpu（free）），固定候选：`2.5`（默认）
+   - （`io` 为旧参数名：若只给 `io`，则同时作为 `memcpy` 与 `cpu` 的默认值）
+   - 通信阈值 `comm`（**只作用于 comm，不含 pp_comm；覆盖集合通信 + P2P（send/receive）链路**），固定候选：`1.3`（默认）
+     - **询问文案必须写明作用域**（根据数据级别/表选择）：
+       - `level1` / `cluster` 且含 Matrix 表（ClusterCommunicationMatrix / CommAnalyzerMatrix）→ 问「通信阈值 comm（**链路级检测：链路级判定阈值 = 按桶样本量 n 自适应的 z 阈值 × comm，覆盖集合通信 + P2P（send/receive）链路**，默认 1.3）」
+       - 无 Matrix 表（回退两级带宽口径）或 `levelnone` / `level0` → 问「集合通信带宽阈值 comm（**集合通信带宽检测**，默认 1.3）」
+     - **候选值恒定 `1.3`**；不要只写「集合通信阈值 comm」而不说明作用域（链路级检测同时覆盖集合通信与 P2P 链路）。
    - PP 点对点通信等待占比阈值 `pp_comm`（作用于 pp_comm，单位是百分比），固定候选：
      `5`（默认）/ `10` / `15`
    - **候选项必须恒定**：同一阈值每次询问展示的候选项完全一致，不要临时增删变化。
    - **不要自行添加「其他」选项**：询问工具自带「输入其他内容」，自定义值走它即可。
-   - 用户给出数值后，命令中加 `compute=<值> io=<值> comm=<值> pp_comm=<百分比>`。
+   - 用户给出数值后，命令中加 `compute=<值> memcpy=<值> cpu=<值> comm=<值> pp_comm=<百分比>`。
    - **按数据级别决定问哪几组**：
-     - `cluster`（单文件 db）问 `compute` + `io` + `comm`（不做 pp_comm 检测，**不要问**）；
-     - `levelnone`（TASK 仅 MsTx）问 `io` + `comm` + `pp_comm`（计算类已跳过）；
-     - `level0` 问 `compute` + `io` + `comm` + `pp_comm`；
-     - `level1` 问 `compute` + `io` + `comm`（level1 不做 pp_comm 检测，**不要问**）。
+     - `cluster`（单文件 db）问 `compute` + `cpu` + `comm`（不做 pp_comm 检测，**不要问**；cluster 无 MEMCPY_ASYNC，不问 memcpy）；
+     - `levelnone`（TASK 仅 MsTx）问 `cpu` + `comm` + `pp_comm`（计算类/内存搬运已跳过）；
+     - `level0` 问 `compute` + `memcpy` + `cpu` + `comm` + `pp_comm`；
+     - `level1` 问 `compute` + `memcpy` + `cpu` + `comm`（level1 不做 pp_comm 检测，**不要问**）。
 2. **是否删除已有数据**（op_metric 等中间文件）：
    - 用户选"删除" → 加 `clean=yes`
    - 用户选"保留" → 加 `clean=no`
-   - **cluster db 单文件无需询问**：无解析步骤、无中间产物，输出文件（`straggler_detection_result.json` / `detection_report.log`）每次直接覆盖写，`clean` 对它无意义。
+   - **cluster db 单文件无需询问**：无 `op_metric` 解析步骤，不询问 `clean`；输出文件（`straggler_detection_result.json` / `detection_report.log`）每次直接覆盖写。通信指标缓存 `detection_output/comm_metric.json` 按源 db 指纹自动复用/重建，不参与 `clean` 询问。
 3. **是否关闭慢通信带宽的跨 rank 对齐**（`no-align`，默认**否**）——**按数据级别决定**：
    - **`levelnone` / `level0`（旧带宽口径）→ 需要问**：
      - 用户选"关闭"（用全体 rank 算子时长的扁平池算带宽，适用于跨 rank 对齐失败的数据）→ 加 `no-align`
@@ -208,6 +206,20 @@ verl 混合部署时，一次采集会在同一节点产出**多组 worker*_asce
 - **空 / master db 处理**：部分 `master_*` 目录下有空的 master db（无 `STEP_TIME`/`PYTORCH_API`/`TASK` 表），应跳过，仅用含核心表的 rank db。
 - **无通信域名时（情况 A，group_name 全空）的检测退化**：按 `HOST_INFO.hostUid` 物理节点分组（相同 hostUid 的 rank 为一组）作为检测组，检测计算/IO/通信单卡类指标；通信域组间指标（`comm`，`HasNamedDomain=False` 时）**直接跳过**（无域名无法解释对应 tp/ep）。Host 维持节点间拉齐。
 - **有命名域但未命中检测优先级（情况 B）**：检测组同样退化到物理节点分组，但通信域组间指标**仍然检测**（`HasNamedDomain=True`），检出慢通信组时可带域名。
+
+## 检测原理与取舍
+
+本 skill 是一个朴素、透明、可复现的数值检测层，不是根因分析器：
+
+- 计算类：检测对应算子的平均执行时间；
+- 通信类：检测带宽；
+- Host 侧：检测算子在 Host 上的耗时 / NPU 空闲时间；
+- 内存搬运：检测 MEMCPY_ASYNC 平均耗时；
+- 统一输入 KMeans + Z-score + 肘部法的异常检测，输出劣化数值。
+
+它只回答四件事：检测了什么、怎么检的、劣化多少、哪些没检/为什么没检。不做根因推断，不给优化建议；需要根因/建议时，交给专用 skill。
+
+已知不足（输出里会明确标注）：MEMCPY_ASYNC 的结构性误报、cluster 的 computing/free 仅作粗筛、PP/comm 的漏报/误报。
 
 ## 输出
 
