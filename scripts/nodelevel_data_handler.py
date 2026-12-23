@@ -526,7 +526,7 @@ def _load_level1_comm_rows(input_path: str, parallels: Dict[str, List[List[int]]
     return comm
 
 
-_COMM_ALGO = "link_v1"
+_COMM_ALGO = "link_v5_level1_strict_map"
 
 
 def _comm_metric_fingerprint(files, rank_set, parallels, z_scale=None) -> Dict[str, Any]:
@@ -1091,20 +1091,93 @@ def _load_cluster_link_rows(db_path: str,
     return rows
 
 
+def _double_hash(data: str) -> int:
+    """与 msprof-analyze double_hash 一致：group_name -> analysis.db 的 group_name hash。"""
+    uint32_max = 0xFFFFFFFF
+    h0, h1 = 0, 0
+    for ch in str(data or ""):
+        h0 = (h0 * 29 + ord(ch)) & uint32_max
+        h1 = (h1 * 131 + ord(ch)) & uint32_max
+    return (h0 << 32) | h1
+
+
+def _read_level1_group_meta_from_group_info(input_path: str) -> Dict[str, Any]:
+    """没有 profiler_metadata.json 时，用 op_metric/group_info_*.json 兜底：
+    它同样有 group_name_* -> {group_name, global_ranks}，与 analysis.db 的
+    group_name（double_hash(group_name_*)）对应。"""
+    for d in (os.path.join(input_path, "op_metric"), input_path):
+        if not os.path.isdir(d):
+            continue
+        try:
+            names = [fn for fn in os.listdir(d)
+                     if fn.startswith("group_info_") and fn.endswith(".json")]
+        except OSError:
+            continue
+        out: Dict[str, Any] = {}
+        for fn in sorted(names):
+            try:
+                with open(os.path.join(d, fn), encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                continue
+            for gkey, gi in (data or {}).items():
+                if not isinstance(gi, dict):
+                    continue
+                gr = gi.get("global_ranks")
+                if not isinstance(gr, list) or not gr:
+                    continue
+                try:
+                    grs = sorted(int(x) for x in gr)
+                except (TypeError, ValueError):
+                    continue
+                out[str(_double_hash(gkey))] = (str(gi.get("group_name") or ""), grs)
+        if out:
+            return out
+    return {}
+
+
+def _read_level1_group_meta(root: str) -> Dict[str, Any]:
+    """读 master 的 profiler_metadata.json -> {group_hash: (domain, sorted global_ranks)}。
+
+    profiler_metadata.json 的 parallel_group_info 里每个 group_name_* 带 global_ranks，
+    与 analysis.db 的 group_name（double_hash(group_name)）一一对应，多节点也适用。
+    """
+    path = os.path.join(root, "profiler_metadata.json")
+    if not os.path.exists(path):
+        path = os.path.join(os.path.dirname(os.path.abspath(root)), "profiler_metadata.json")
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    out: Dict[str, Any] = {}
+    for gkey, gi in (data.get("parallel_group_info") or {}).items():
+        if not isinstance(gi, dict):
+            continue
+        gr = gi.get("global_ranks")
+        if not isinstance(gr, list) or not gr:
+            continue
+        try:
+            grs = sorted(int(x) for x in gr)
+        except (TypeError, ValueError):
+            continue
+        out[str(_double_hash(gkey))] = (str(gi.get("group_name") or ""), grs)
+    return out
+
+
 def _load_level1_link_rows(input_path: str,
                            parallels: Dict[str, List[List[int]]]) -> Optional[List[Dict[str, Any]]]:
     """读每个 master 的 analysis.db 的 CommAnalyzerMatrix -> 链路级记录（无表返回 None 走旧口径回退）。"""
     start = time.monotonic()
-    rank_domains: Dict[int, set] = {}
-    for domain, groups in (parallels or {}).items():
-        for g in groups:
-            for r in g:
-                rank_domains.setdefault(int(r), set()).add(domain)
     rows: List[Dict[str, Any]] = []
     seen = set()
     found_matrix = False
     for root, _dirs, files in os.walk(input_path):
-        if not any(fn.startswith("ascend_pytorch_profiler_") and fn.endswith(".db") for fn in files):
+        prof_dbs = [fn for fn in files
+                    if fn.startswith("ascend_pytorch_profiler_") and fn.endswith(".db")]
+        if not prof_dbs:
             continue
         analysis_db = os.path.join(root, "analysis.db")
         if not os.path.exists(analysis_db):
@@ -1116,34 +1189,69 @@ def _load_level1_link_rows(input_path: str,
                 con.close()
                 continue
             found_matrix = True
+            meta = _read_level1_group_meta(root)
+            if not meta:
+                meta = _read_level1_group_meta_from_group_info(input_path)
+            if not meta:
+                logger.warning(
+                    "[SLOWNODE ALGO] level1 链路级：无并行组元数据"
+                    "（profiler_metadata.json / group_info_*.json 均缺失），回退两级带宽检测")
+                con.close()
+                return None
             q = (
                 "SELECT step, hccl_op_name, src_rank, dst_rank, transport_type, "
-                "transit_size, bandwidth FROM CommAnalyzerMatrix "
+                "transit_size, bandwidth, group_name FROM CommAnalyzerMatrix "
                 "WHERE hccl_op_name LIKE '%-total' AND transport_type <> 'LOCAL'"
             )
-            for step, op, src, dst, tt, sz, bw in cur.execute(q):
+            raw = cur.execute(q).fetchall()
+            by_group: Dict[Any, List[Any]] = defaultdict(list)
+            for r in raw:
+                by_group[r[7]].append(r)
+            for _gname, rs in by_group.items():
+                # level1 CommAnalyzerMatrix 的 src/dst 是组内局部 rank（0..k-1），
+                # 需映射回全局 rank：优先用本 master 的 profiler_metadata.json
+                # （parallel_group_info 的 global_ranks，与 group_name 的 double_hash 对应，多节点同样适用）
                 try:
-                    src_i, dst_i = int(float(src)), int(float(dst))
+                    k = max(max(int(float(x[2])), int(float(x[3]))) for x in rs) + 1
                 except (TypeError, ValueError):
                     continue
-                sz_f = float(sz or 0.0)
-                bw_f = float(bw or 0.0)
-                if sz_f < config.LINK_MIN_SIZE_MB or bw_f <= 0:
-                    continue
-                op_type = str(op or "").split("-total")[0].strip().lower()
-                if not op_type:
-                    continue
-                domains = sorted(rank_domains.get(src_i) or {"default_group"})
-                domain = domains[0] if domains else "default_group"
-                key = (op_type, str(tt or ""), str(step or ""), src_i, dst_i)
-                if key in seen:
-                    continue
-                seen.add(key)
-                rows.append({
-                    "domain": domain, "op": op_type, "transport": str(tt or ""),
-                    "step": str(step or ""), "src": src_i, "dst": dst_i,
-                    "size": sz_f, "bw": bw_f,
-                })
+                # level1 CommAnalyzerMatrix 的 src/dst 是组内局部 rank（0..k-1），必须映射回全局 rank：
+                # ① master 的 profiler_metadata.json（parallel_group_info.global_ranks）
+                # ② op_metric/group_info_*.json（同样有 group_name_* -> global_ranks）
+                # 都拿不到 / 与 group hash 对不上 / 大小对不上 → 返回 None，回退两级带宽检测（rank + 组级别）
+                info = meta.get(str(_gname))
+                if not info or len(info[1]) != k:
+                    logger.warning(
+                        f"[SLOWNODE ALGO] level1 链路级：group {_gname}（局部 rank 数 {k}）"
+                        f"无法映射到全局 rank，回退两级带宽检测")
+                    con.close()
+                    return None
+                domain, gl = info
+                l2g = {i: gl[i] for i in range(k)}
+                for step, op, src, dst, tt, sz, bw, _g in rs:
+                    try:
+                        src_i, dst_i = int(float(src)), int(float(dst))
+                    except (TypeError, ValueError):
+                        continue
+                    sz_f = float(sz or 0.0)
+                    bw_f = float(bw or 0.0)
+                    if sz_f < config.LINK_MIN_SIZE_MB or bw_f <= 0:
+                        continue
+                    op_type = str(op or "").split("-total")[0].strip().lower()
+                    if not op_type:
+                        continue
+                    a = l2g.get(src_i, src_i)
+                    b = l2g.get(dst_i, dst_i)
+                    key = (op_type, str(tt or ""), str(step or ""), a, b,
+                           round(sz_f, 6), round(bw_f, 4))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    rows.append({
+                        "domain": domain, "op": op_type, "transport": str(tt or ""),
+                        "step": str(step or ""), "src": a, "dst": b,
+                        "size": sz_f, "bw": bw_f,
+                    })
             con.close()
         except Exception as e:
             logger.warning(f"[SLOWNODE ALGO] 读取 {analysis_db} 的 CommAnalyzerMatrix 失败：{e}")
