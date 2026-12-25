@@ -7,7 +7,7 @@
 
 ---
 
-## 1. 七类指标总览
+## 1. 八类指标总览
 
 | 类别 | 指标列 | 检测方式 |
 |---|---|---|
@@ -17,6 +17,7 @@
 | `cpu` | `ZP_Host`（通信 + Kernel 的 Host 耗时均值）；cluster 单文件用 `ClusterStepTraceTime.free` | 按物理节点拉齐后通用算法（异常项 = 节点 `hostName`） |
 | `computing_load` | cluster 单文件 `ClusterStepTraceTime.computing`（逐 rank 聚合值） | 同检测组内按 step 取中位数，rank 的 `computing / 中位数` 取各 step 中位数（**偏大**粗筛，不能替代慢计算） |
 | `comm` | 集合通信带宽 | 带宽聚类（**min 方向**），两套口径见 §4 |
+| `comm_link` | 链路矩阵（`CommAnalyzerMatrix` / `ClusterCommunicationMatrix`） | 链路级：按桶（domain、算子、transport、包大小、是否域内）median/MAD 算 z，阈值 = 自适应 z(n) × `comm` 阈值；`level1` / `cluster` 有矩阵表时优先于两级带宽口径 |
 | `pp_comm` | `PP_WaitGap`（点对点结束 → 下一次集合通信结束的间隔） | 比较域内逐 rank 比较，按 PP 通信组上报 |
 
 阈值分组：
@@ -24,8 +25,12 @@
 | 分组 | 常量 | 默认 |
 |---|---|---|
 | 计算类（`KERNEL_AICORE` / `kernel_aivec` / `computing_load`） | `COMPUTE_THRESHOLD` | 1.3 |
-| IO/CPU 类（`cpu` / `memcpy_async`） | `IO_THRESHOLD` | 2.5 |
-| 通信类（`comm` / `pp_comm`） | `COMM_THRESHOLD` / `PP_WAIT_RATIO_THRESHOLD` | 1.3 / 5% |
+| 内存搬运（`memcpy_async`） | `MEMCPY_THRESHOLD` | 2.5 |
+| CPU/Host（`cpu`） | `CPU_THRESHOLD` | 2.5 |
+| 通信类（`comm` / `pp_comm` 基准；链路级 `comm_link` 基准） | `COMM_THRESHOLD` / `PP_WAIT_RATIO_THRESHOLD` | 1.3 / 5% |
+| 链路级判定阈值 | `自适应 z(n) × COMM_THRESHOLD` | 随桶样本量 n 变化 |
+
+> `io` 为旧参数名：未单独给 `memcpy` / `cpu` 时，两者默认取 `io`。
 
 > 指标性质：`comm` 带宽、`KERNEL_AICORE`、`KERNEL_AIVEC` 是直接指标，可直接做组内中位数比较；`free`、`computing`、`KERNEL_MIX_AIV` 是聚合/代理指标，只能做相对粗筛，不能单独对某个 host/rank 下绝对结论。
 
@@ -106,10 +111,16 @@ cluster 单文件没有 `op_metric/global_rank_*.csv`，但 `ClusterStepTraceTim
   3. **只有在该域所有 `opType` 上都异常的组**才上报，劣化指数取各 `opType` 的最大值。
 
 - **新两级口径（`level1` / `cluster`）**，取自 `analysis.db` 的 `CommAnalyzerBandwidth`（或 `cluster_analysis.db` 的 `ClusterCommunicationBandwidth`）：
-  每 `(域, 算子类型, count)` 取**全体 rank 带宽的中位数**作基准；每 rank 指标 = 各 `(算子类型, count)` 上 `带宽 / 中位数` 的均值（≈1 正常、越小越慢）。
+  每 `(域, 算子类型, count)` 取**全体 rank 带宽的中位数**作基准、耗时中位数作权重；每 rank 指标 = 时间加权调和平均 `Σw / Σ(w / (带宽 / 中位数))`（≈1 正常、越小越慢）。
   - **Level-1（组内）**：对组内 rank 指标做 kmeans（min 方向）→ 慢 rank，上报为**单卡键**（键含域名，如 `ep:5`，展示为 `ep[5]`）；**单组域也做**。
-  - **Level-2（组间）**：每组取组内均值，域内所有组做 kmeans（min 方向）→ 慢组，上报为**组键**；需 **≥2 个组**。
+  - **Level-2（组间）**：用跨组可比 key（算子类型、包大小、count），组内先聚合 size/time 再算同样比值；域内所有组做 kmeans（min 方向）→ 慢组，上报为**组键**；需 **≥2 个组**。
   - 两级结果都写进 `comm`。此口径**不使用** `no-align`。
+
+- **链路级口径（`comm_link`，`level1` / `cluster` 有链路矩阵表时优先）**，取自 `analysis.db` 的 `CommAnalyzerMatrix` 或 cluster db 的 `ClusterCommunicationMatrix`：
+  1. **分桶**：细桶 `(op_type, transport, log2(size), src, dst)`；样本数 < `LINK_FINE_MIN_N(=8)` 时退化为粗桶 `(op_type, transport, log2(size), is_intra)`；
+  2. **判定**：桶内 `median/MAD`（MAD 下限 `LINK_MAD_FLOOR_RATIO(=0.005) × median`），`z = 0.6745 × (bw − median) / MAD`；`z < −(link_z_threshold(n) × comm 阈值)` 判异常；
+  3. **上报**：按 `(domain, src, dst, transport, op)` 聚合最差 z，劣化指数 = 桶中位 / 最差带宽；结果写入 `faults.comm.metrics.links`，并据此生成慢通信卡 / 慢通信域；
+  4. **level1 映射**：`profiler_metadata.json` 的 `parallel_group_info`（缺失时用 `op_metric/group_info_*.json`）经 `double_hash` 对应 `analysis.db` 的 `group_name`。
 
 **`pp_comm`（PP 慢通信）**
 点对点传输不在带宽白名单内，单独检测。

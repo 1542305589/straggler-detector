@@ -18,12 +18,13 @@ Slow Node Detection 算法，用于检测 AI 训练/推理集群中的慢节点�
 ## 检测结论（自然语言）
 
 - 检测结束后**直接在控制台输出**结论文本（不落盘）：按 `1、计算类 / 2、通信类 / 3、Host侧 / 4、内存搬运类`
-  输出，括号内为 `劣化程度 - 1` 的百分数（`pp_comm` 例外，直接是等待占比百分数）；计算类每个指标超过 3 张卡时也取 TOP3；通信类分“慢通信卡 / 慢通信域 / PP点对点通信等待”，慢通信卡带通信域名（如 `tp Rank6`），各取 TOP3 故障点；
+  输出，括号内为 `劣化程度 - 1` 的百分数（`pp_comm` 例外，直接是等待占比百分数）；计算类每个指标超过 3 张卡时也取 TOP3；通信类分“慢通信卡 / 慢通信域 / 慢链路 / PP点对点通信等待”，慢通信卡带通信域名（如 `tp Rank6`），各取 TOP3 故障点；
   若异常来自 JSON 中带 `note` 的指标，同时打印该 `note`。
+- 链路级检测（`comm_link`）命中时，通信类小节会多一段 `慢链路：<链路>(<劣化>%)…` 及一行 `说明：`：按桶的 median/MAD 算 z，阈值 = 自适应 z(n) × comm 阈值，劣化指数 = 桶中位 / 最差带宽。
 - 结论开头会打印一行 `说明：`，解释括号内百分数的含义（相对基线的劣化比例，即 `劣化程度 − 1`；`pp_comm` 为等待时间占会话时长的比例）。
 - `level1` / `cluster` 的通信类有异常时会附带一行 `说明：`：慢通信卡为**组内检测**，表示该卡带宽相对同组其他 rank 较低；慢通信域为**组间检测**，表示该组有效带宽相比其他组更低。
 - 该数据级别未参与检测的类别，在对应小节输出 `未评估（原因）`，**不得写成 `无`**（`无` 只表示已检测且未发现异常）。
-- 若某类指标**数据缺失**（op_metric CSV 缺失/为空、缺少 `PP_WaitGap` 列等），对应小节输出 `未评估（数据缺失：…）`，并在汇总表后注明缺失的 rank；**全部指标都缺失时不执行检测、不写结果文件，直接以非零码退出**，禁止输出「无异常」。
+- 若某类指标**数据缺失**（op_metric CSV 缺失/为空、缺少 `PP_WaitGap` 列等），对应小节输出 `未评估（数据缺失：…）`，并在汇总表后注明缺失的 rank；派生缓存不完整时会先自动重建（见「重要注意事项」），只有源数据也不可用、无法重建时才以非零码退出，禁止输出「无异常」。
 - **最终回答里必须原样引用控制台输出的结论**，逐字照抄（含括号里的基线 rank 列表），
   **禁止改写、精简、换说法，禁止补充结论里没有的解释或推断**。
 - **禁止**提 `verdict`、`rule_id`、置信度、检测组判定逻辑等内部概念。
@@ -33,18 +34,19 @@ Slow Node Detection 算法，用于检测 AI 训练/推理集群中的慢节点�
   （跨 rank 对齐取组内最短时长 / no-align 取前 10% 均值），**不要说成"未评估"或"没有带宽数据"**。
   控制台怎么输出，你就怎么说；它没写的，不要补。
 
-## 检测的 6 类指标
+## 检测的指标
 
 | 类别 | 指标列 | 检测方式 |
 |---|---|---|
 | `comm` | `{domain}_{opType}_{count}`（带宽） | 带宽聚类（min 方向，多 opType 交叉验证） |
+| `comm_link` | 链路矩阵（`CommAnalyzerMatrix` / `ClusterCommunicationMatrix`） | 链路级检测：按桶（domain、算子、transport、包大小、是否域内）median/MAD 算 z，阈值 = 自适应 z(n) × `comm` 阈值；覆盖集合通信 + P2P（send/receive）链路 |
 | `pp_comm` | `PP_WaitGap`（点对点结束→下一次集合通信结束间隔） | 比较域（TP>CP>DP）内逐 rank，(组内最大−本值)/会话 > 5%；按 PP 通信组上报（取组内最大） |
 | `KERNEL_AICORE` | `KERNEL_AICORE` | 检测组内 + 通用算法 |
 | `kernel_aivec` | `KERNEL_AIVEC` | 检测组内 + 通用算法 |
 | `memcpy_async` | `MEMCPY_ASYNC` | 检测组内 + 通用算法 |
 | `cpu` | `ZP_Host` | 节点对齐 + 通用算法 |
 
-> 数据级别影响检测范围：`level0`/`level1` 做全部 6 类；`levelnone`（TASK 仅 `MsTx`，无计算/搬运算子）跳过 `KERNEL_AICORE`/`kernel_aivec`/`memcpy_async`；`cluster` 单文件评估 `comm` + `computing_load`（ClusterStepTraceTime.computing 聚合值，仅混合负载粗筛）+ `cpu`（ClusterStepTraceTime.free，Host 级 stall 粗筛）。慢计算需原始 `KERNEL_AICORE`/`KERNEL_AIVEC` 复核。
+> 数据级别影响检测范围：`level0`/`level1` 做全部 6 类；`levelnone`（TASK 仅 `MsTx`，无计算/搬运算子）跳过 `KERNEL_AICORE`/`kernel_aivec`/`memcpy_async`；`cluster` 单文件评估 `comm` + `computing_load`（ClusterStepTraceTime.computing 聚合值，仅混合负载粗筛）+ `cpu`（ClusterStepTraceTime.free，Host 级 stall 粗筛）。`level1` / `cluster` 若存在链路矩阵表（`CommAnalyzerMatrix` / `ClusterCommunicationMatrix`），`comm` 走链路级检测（结果写入 `comm_link`），否则回退两级带宽口径。慢计算需原始 `KERNEL_AICORE`/`KERNEL_AIVEC` 复核。
 
 **数据级别**（自动识别，决定 `comm` 的口径与检测范围）：
 
@@ -52,8 +54,8 @@ Slow Node Detection 算法，用于检测 AI 训练/推理集群中的慢节点�
 |------|----------|----------|
 | `level0` | 目录；`ascend_pytorch_profiler_*.db` 的 `TASK.taskType` 含 `KERNEL_AICORE`/`KERNEL_AIVEC`/`MEMCPY_ASYNC` | 全部 6 类 |
 | `levelnone` | 目录；`TASK.taskType` 仅 `MsTx`（无计算/搬运算子） | 跳过 `KERNEL_AICORE`/`kernel_aivec`/`memcpy_async`；其余照跑 |
-| `level1` | profiler db 同目录有 `analysis.db` 且含 `CommAnalyzerBandwidth` 带宽 | 6 类，但 `comm` 用新两级带宽口径，且跳过 `pp_comm` |
-| `cluster` | `path` 是单文件 db，含 `CommunicationGroupMapping` 与 `ClusterCommunicationBandwidth` | `comm`（新两级带宽口径）+ `computing_load`（混合负载粗筛）+ `cpu`（Host 级 stall 粗筛） |
+| `level1` | profiler db 同目录有 `analysis.db` 且含 `CommAnalyzerBandwidth` 带宽 | 6 类；`comm` 优先链路级（`CommAnalyzerMatrix`），否则两级带宽口径；跳过 `pp_comm` |
+| `cluster` | `path` 是单文件 db，含 `CommunicationGroupMapping` 与 `ClusterCommunicationBandwidth` | `comm`（优先链路级 `ClusterCommunicationMatrix`，否则两级带宽口径）+ `computing_load`（混合负载粗筛）+ `cpu`（Host 级 stall 粗筛） |
 
 ## 使用方法
 
@@ -114,7 +116,7 @@ result = main.run_detection("/path/to/data", compute=1.3, memcpy=2.5, cpu=2.5, c
 
 每次执行检测前，**必须依次询问以下参数**，等用户明确答复后再执行，**禁止跳过询问环节**：
 
-1. **四组检测阈值**——**逐个询问**（一次只问一个阈值，禁止把多个阈值合成一个问题）：
+1. **检测阈值**（共 5 项：`compute` / `memcpy` / `cpu` / `comm` / `pp_comm`，按数据级别询问其中几项）——**逐个询问**（一次只问一个阈值，禁止把多个阈值合成一个问题）：
    - 计算类阈值 `compute`（作用于 KERNEL_AICORE / kernel_aivec；`cluster` 级别用于 computing_load），固定候选：`1.3`（默认）
    - 内存搬运类阈值 `memcpy`（作用于 MEMCPY_ASYNC），固定候选：`2.5`（默认）
    - CPU 类阈值 `cpu`（作用于 cpu（ZP_Host）；`cluster` 级别用于 cpu（free）），固定候选：`2.5`（默认）
@@ -212,7 +214,7 @@ verl 混合部署时，一次采集会在同一节点产出**多组 worker*_asce
 本 skill 是一个朴素、透明、可复现的数值检测层，不是根因分析器：
 
 - 计算类：检测对应算子的平均执行时间；
-- 通信类：检测带宽；
+- 通信类：两级带宽口径（组内逐卡 / 组间逐组，期望耗时 / 实际耗时），有链路矩阵时走链路级检测（桶内 median/MAD 的 z 值）；
 - Host 侧：检测算子在 Host 上的耗时 / NPU 空闲时间；
 - 内存搬运：检测 MEMCPY_ASYNC 平均耗时；
 - 统一输入 KMeans + Z-score + 肘部法的异常检测，输出劣化数值。
@@ -227,19 +229,19 @@ verl 混合部署时，一次采集会在同一节点产出**多组 worker*_asce
 
 1. `op_metric/global_rank_*.csv` — 解析后的性能指标
 2. `op_metric/group_info_*.json` — 并行域信息
-3. `op_metric/` 下另有通信指标缓存：level1 为 `op_metric/comm_metric.json`，cluster 为 `detection_output/comm_metric.json`。缓存内容为与阈值无关的通信指标（`card` 组内逐卡 / `group` 组间逐组），按源 db 的 `mtime/size`、rank 集合、拓扑和算法版本自动失效；缓存不完整时自动按 `clean=yes` 全量重建。
-3. `straggler_detection_result.json` — 检测结果（schema_version 2.0，按 `faults.compute/comm/host/memcpy` 分组）
+3. `op_metric/` 下另有通信指标缓存：level1 为 `op_metric/comm_metric.json`，cluster 为 `detection_output/comm_metric.json`。两级带宽口径缓存 `card`（组内逐卡）/ `group`（组间逐组）；链路级口径缓存 `mode=link` 的链路指标（`links` 等）。按源 db 的 `mtime/size`、rank 集合、拓扑、算法版本与 `comm` 阈值（链路 `z_scale`）自动失效；缓存不完整时自动按 `clean=yes` 全量重建。
+4. `straggler_detection_result.json` — 检测结果（schema_version 2.0，按 `faults.compute/comm/host/memcpy` 分组；链路级结果在 `faults.comm.metrics.links`）
    - 只用 `note` 承载说明文字，没有 `display_name`；
    - 数值键统一叫 `degradation`（`pp_comm` 的是等待占会话的比例，其 `note` 会说明）；
    - **该等级不参与检测的键直接不出现**：`cluster` 无 `KERNEL_AICORE`/`KERNEL_AIVEC`/`pp_comm`/`ZP_Host`/整个 `memcpy`；`levelnone` 无 `KERNEL_AICORE`/`KERNEL_AIVEC`/整个 `memcpy`；`level1` 无 `pp_comm`；
-   - `thresholds` 键名：`compute` / `io/host` / `comm`，有 PP 检测的等级另有 `pp_comm`（百分数）。
+   - `thresholds` 键名：`compute` / `cpu` / `memcpy` / `comm` / `comm_link`（`adaptive_z(n)*comm`），有 PP 检测的等级另有 `pp_comm`（百分数）。
    - `evaluation.unavailable`：本次因数据缺失等原因未能评估的类别 -> 原因（schema 2.0 增量字段）；结论层回读该字段区分「无数据」与「无异常」。
    - `evaluation.partial_ranks`：仅部分 rank 缺数据时出现，记录缺失的 rank 列表（与 stdout 的「注意：N/M 张卡缺少指标数据」一致）。
-4. `detection_report.log` — 可视化详情报告
-5. **最终输出逐类别汇总表**（渲染到调用方 agent 的 stdout，不进任何 log 文件）——检测结束时在 stdout 打印一张 ASCII 框线表格，**一行一个异常点位**，列：`类别 | 异常点位 | 劣化指数 | 劣化阈值`（类别用 op_metric 指标列名，如 `KERNEL_AIVEC`/`MEMCPY_ASYNC`；异常点位为 `ep[5]`、`tp[0,1]`、`pp[0,2,4,6]`、`worker1`、`rank 3` 等；劣化指数为数值，PP 等待占比为百分数）；无异常时打印含"无异常"提示的单行表。
+5. `detection_report.log` — 可视化详情报告
+6. **最终输出逐类别汇总表**（渲染到调用方 agent 的 stdout，不进任何 log 文件）——检测结束时在 stdout 打印一张 ASCII 框线表格，**一行一个异常点位**，列：`类别 | 异常点位 | 劣化指数 | 劣化阈值`（类别用 op_metric 指标列名，如 `KERNEL_AIVEC`/`MEMCPY_ASYNC`/`comm_link`；异常点位为 `ep[5]`、`tp[0,1]`、`pp[0,2,4,6]`、`worker1`、`rank 3` 等；劣化指数为数值，PP 等待占比为百分数）；无异常时打印含"无异常"提示的单行表。
 
 ## 算法说明
 
-检测核心为 `scripts/kmeans_detector.py` 的 `general_anomaly_detection`（KMeans + Z-score + 肘部法 + 异常簇细分）。阈值分组：计算类（KERNEL_AICORE / kernel_aivec / computing_load）= `compute`（默认 1.3），IO/CPU 类（cpu / memcpy_async）= `io`（默认 2.5），通信类（comm / pp_comm）= `comm`（默认 1.3）。
+检测核心为 `scripts/kmeans_detector.py` 的 `general_anomaly_detection`（KMeans + Z-score + 肘部法 + 异常簇细分）。阈值分组：计算类（KERNEL_AICORE / kernel_aivec / computing_load）= `compute`（默认 1.3）；内存搬运（memcpy_async）= `memcpy`（默认 2.5）；CPU/Host（cpu）= `cpu`（默认 2.5）；通信类（comm / pp_comm 的基准）= `comm`（默认 1.3），链路级 `comm_link` 的判定阈值为 `自适应 z(n) × comm`。`io` 为旧参数名，未单独给 `memcpy` / `cpu` 时作为两者默认值。
 
-**需要解释「为什么这么判」时，按需加载 `references/detection.md`**：七类指标总览、通用异常算法逐步流程、检测组优先级、`comm` 两套口径的完整公式、`cpu` 节点拉齐机制、`pp_comm` 的 `PP_WaitGap` 定义与比较域、实现文件一览。
+**需要解释「为什么这么判」时，按需加载 `references/detection.md`**：指标总览（含链路级 `comm_link`）、通用异常算法逐步流程、检测组优先级、`comm` 各口径的完整公式、`cpu` 节点拉齐机制、`pp_comm` 的 `PP_WaitGap` 定义与比较域、实现文件一览。
