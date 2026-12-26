@@ -526,7 +526,7 @@ def _load_level1_comm_rows(input_path: str, parallels: Dict[str, List[List[int]]
     return comm
 
 
-_COMM_ALGO = "link_v5_level1_strict_map"
+_COMM_ALGO = "link_v6_level1_strict_map"
 
 
 def _comm_metric_fingerprint(files, rank_set, parallels, z_scale=None) -> Dict[str, Any]:
@@ -1195,9 +1195,9 @@ def _load_level1_link_rows(input_path: str,
             if not meta:
                 logger.warning(
                     "[SLOWNODE ALGO] level1 链路级：无并行组元数据"
-                    "（profiler_metadata.json / group_info_*.json 均缺失），回退两级带宽检测")
+                    "（profiler_metadata.json / group_info_*.json 均缺失），跳过该 db")
                 con.close()
-                return None
+                continue
             q = (
                 "SELECT step, hccl_op_name, src_rank, dst_rank, transport_type, "
                 "transit_size, bandwidth, group_name FROM CommAnalyzerMatrix "
@@ -1208,25 +1208,26 @@ def _load_level1_link_rows(input_path: str,
             for r in raw:
                 by_group[r[7]].append(r)
             for _gname, rs in by_group.items():
-                # level1 CommAnalyzerMatrix 的 src/dst 是组内局部 rank（0..k-1），
-                # 需映射回全局 rank：优先用本 master 的 profiler_metadata.json
-                # （parallel_group_info 的 global_ranks，与 group_name 的 double_hash 对应，多节点同样适用）
+                # level1 CommAnalyzerMatrix 的 src/dst 是组内局部 rank，映射回全局 rank：
+                # 组大小以元数据里 global_ranks 的长度为准（不能按当前 db 出现过的最大 rank 推算，
+                # 单 rank 视角的 analysis.db 只记录本 rank 发出的链路，最大 rank 会偏小）。
+                info = meta.get(str(_gname))
+                if not info:
+                    logger.warning(
+                        f"[SLOWNODE ALGO] level1 链路级：group {_gname} 在元数据中找不到，跳过该组")
+                    continue
+                domain, gl = info
+                k = len(gl)
                 try:
-                    k = max(max(int(float(x[2])), int(float(x[3]))) for x in rs) + 1
+                    local_ranks = ([int(float(x[2])) for x in rs]
+                                   + [int(float(x[3])) for x in rs])
                 except (TypeError, ValueError):
                     continue
-                # level1 CommAnalyzerMatrix 的 src/dst 是组内局部 rank（0..k-1），必须映射回全局 rank：
-                # ① master 的 profiler_metadata.json（parallel_group_info.global_ranks）
-                # ② op_metric/group_info_*.json（同样有 group_name_* -> global_ranks）
-                # 都拿不到 / 与 group hash 对不上 / 大小对不上 → 返回 None，回退两级带宽检测（rank + 组级别）
-                info = meta.get(str(_gname))
-                if not info or len(info[1]) != k:
+                if any(r < 0 or r >= k for r in local_ranks):
                     logger.warning(
-                        f"[SLOWNODE ALGO] level1 链路级：group {_gname}（局部 rank 数 {k}）"
-                        f"无法映射到全局 rank，回退两级带宽检测")
-                    con.close()
-                    return None
-                domain, gl = info
+                        f"[SLOWNODE ALGO] level1 链路级：group {_gname} 局部 rank 越界"
+                        f"（组大小 {k}），跳过该组")
+                    continue
                 l2g = {i: gl[i] for i in range(k)}
                 for step, op, src, dst, tt, sz, bw, _g in rs:
                     try:
@@ -1240,8 +1241,8 @@ def _load_level1_link_rows(input_path: str,
                     op_type = str(op or "").split("-total")[0].strip().lower()
                     if not op_type:
                         continue
-                    a = l2g.get(src_i, src_i)
-                    b = l2g.get(dst_i, dst_i)
+                    a = l2g[src_i]
+                    b = l2g[dst_i]
                     key = (op_type, str(tt or ""), str(step or ""), a, b,
                            round(sz_f, 6), round(bw_f, 4))
                     if key in seen:
@@ -1257,6 +1258,9 @@ def _load_level1_link_rows(input_path: str,
             logger.warning(f"[SLOWNODE ALGO] 读取 {analysis_db} 的 CommAnalyzerMatrix 失败：{e}")
             continue
     if not found_matrix:
+        return None
+    if not rows:
+        logger.warning("[SLOWNODE ALGO] level1 链路级：无可用链路记录，回退两级带宽检测")
         return None
     logger.info(f"[SLOWNODE ALGO] level1 链路级记录：{len(rows)} 条，"
                 f"耗时 {time.monotonic() - start:.3f}s")

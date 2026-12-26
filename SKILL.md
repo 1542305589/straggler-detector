@@ -202,7 +202,7 @@ verl 混合部署时，一次采集会在同一节点产出**多组 worker*_asce
 - **只读原始数据**：解析阶段以 SQLite 只读模式（`mode=ro`）打开 `ascend_pytorch_profiler_*.db`，**不切换 journal_mode、不建索引、不写任何内容**；`DELETE` 模式的只读文件/只读挂载可正常解析，`WAL` 模式则仍受 `-shm` 可写性限制（SQLite 自身约束）。
 - **缓存不完整会自动重建**：`clean=no` 时先检查 `op_metric`（每个 rank 的 CSV / 拓扑 JSON、level1 的 `analysis.db` 与通信指标缓存）；缺任意一块就提示「检测缓存不完整」并按 `clean=yes` 全量重新解析。只有源 db 也不可用时，才输出「未评估」并以非零码退出。
 - **level1 降级提示**：若存在历史通信指标缓存（疑似 level1）但 `analysis.db` 缺失、已按 level0 检测，会输出一行提示，避免被误认为数据本来就是 level0。
-- **回归测试**（仓库内）：`tests/skills/straggler-detector/scripts/` 下三个文件——`test_readonly_db.py`（3 例）、`test_data_availability.py`（23 例）、`test_comm_cache.py`（4 例），已纳入 `scripts/run_ut.sh`。
+- **回归测试**（仓库内）：`tests/skills/straggler-detector/scripts/` 下三个文件——`test_readonly_db.py`（3 例）、`test_data_availability.py`（23 例）、`test_comm_cache.py`（6 例），已纳入 `scripts/run_ut.sh`。
 - **禁止创建 `_db` / 软链接中转目录**：不要为了分类或去重创建任何中转目录；直接以原始数据目录作为输入。
 - **输入与输出目录分离**：纯结果目录只放检测产物，绝不混入 db 原始数据。
 - **空 / master db 处理**：部分 `master_*` 目录下有空的 master db（无 `STEP_TIME`/`PYTORCH_API`/`TASK` 表），应跳过，仅用含核心表的 rank db。
